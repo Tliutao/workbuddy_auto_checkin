@@ -104,12 +104,39 @@ jobs:
         if: steps.res.outputs.need == 'alert'
         uses: actions/cache/restore@v4
         with:
-          path: email-sent-marker
-          key: email-alert-${{ steps.date.outputs.date }}
+          path: alert-sent-marker
+          key: alert-sent-${{ steps.date.outputs.date }}
 
-      - name: 发送 token 失效提醒邮件
+      # 通知策略：优先 Server酱（微信），没配 SendKey 才退回 QQ 邮箱。
+      - name: 通过 Server酱 发微信提醒
+        id: wechat
+        if: steps.res.outputs.need == 'alert' && steps.sent.outputs.cache-hit != 'true' && env.SERVERCHAN_SENDKEY != ''
+        env:
+          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+          FORCE_EMAIL: ${{ github.event.inputs.force_email }}
+        run: |
+          set -euo pipefail
+          TITLE="⚠️ WorkBuddy 签到 token 失效"
+          DESP="**WorkBuddy 签到 token 已失效（HTTP 401），今日签到失败。**\n\n请在 Mac 终端执行以下命令刷新：\n\n\`\`\`bash\nsource ~/.zshrc\ncd ~/soft/wb-auto/workbuddy_auto_checkin\npython refresh_token.py --gh-repo Tliutao/workbuddy_auto_checkin\n\`\`\`\n\n刷新后当日剩余轮次会自动补签。"
+          if [ "$FORCE_EMAIL" = "true" ]; then
+            TITLE="🧪 [链路测试] $TITLE"
+            DESP="（这是一条链路测试消息）\n\n$DESP"
+          fi
+          HTTP=$(curl -s -o /tmp/sc_resp.txt -w "%{http_code}" \
+            -d "title=$TITLE" --data-urlencode "desp=$DESP" \
+            "https://sctapi.ftqq.com/${SERVERCHAN_SENDKEY}.send")
+          echo "Server酱 HTTP $HTTP: $(head -c 200 /tmp/sc_resp.txt)"
+          [ "$HTTP" = "200" ] || { echo "::error::Server酱推送失败"; exit 1; }
+          echo "微信提醒已发送（Server酱）"
+          echo "$(date -u '+%F %T') sent" > alert-sent-marker
+          echo "sent=true" >> "$GITHUB_OUTPUT"
+
+      - name: 发送 token 失效提醒邮件（微信未配置时的回退）
         id: email
-        if: steps.res.outputs.need == 'alert' && steps.sent.outputs.cache-hit != 'true'
+        if: >-
+          steps.res.outputs.need == 'alert' &&
+          steps.sent.outputs.cache-hit != 'true' &&
+          steps.wechat.outcome == 'skipped'
         env:
           QQ_SMTP_USER: ${{ secrets.QQ_SMTP_USER }}
           QQ_SMTP_AUTH_CODE: ${{ secrets.QQ_SMTP_AUTH_CODE }}
@@ -143,14 +170,15 @@ jobs:
               s.sendmail(user, [to], msg.as_string())
           print("提醒邮件已发送至", to)
           PY
-          echo "$(date -u '+%F %T') sent" > email-sent-marker
+          echo "$(date -u '+%F %T') sent" > alert-sent-marker
+          echo "sent=true" >> "$GITHUB_OUTPUT"
 
       - name: 保存今日已提醒标记
-        if: steps.email.outcome == 'success'
+        if: steps.wechat.outputs.sent == 'true' || steps.email.outputs.sent == 'true'
         uses: actions/cache/save@v4
         with:
-          path: email-sent-marker
-          key: email-alert-${{ steps.date.outputs.date }}
+          path: alert-sent-marker
+          key: alert-sent-${{ steps.date.outputs.date }}
 
       - name: 汇总
         if: always()
