@@ -24,6 +24,11 @@ on:
   repository_dispatch:
     types: [wb-daily]
   workflow_dispatch:
+    inputs:
+      force_email:
+        description: '强制发送测试邮件（验证 SMTP 链路，不影响签到）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -74,6 +79,78 @@ jobs:
             echo "::warning::本轮存在未完成项，详见上方日志与飞书卡片"
           fi
           exit 0
+
+      - name: 取当天日期
+        id: date
+        run: echo "date=$(date +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: 判断是否需要邮件提醒
+        id: res
+        env:
+          WB_RESULT_FILE: ${{ runner.temp }}/wb_result.json
+          FORCE_EMAIL: ${{ github.event.inputs.force_email }}
+        run: |
+          # 仅当签到结果为 AUTH（token 失效）或手动强制测试时发信
+          if [ "$FORCE_EMAIL" = "true" ]; then
+            echo "need=alert" >> "$GITHUB_OUTPUT"
+          elif [ -f "$WB_RESULT_FILE" ] && grep -q '"result": "AUTH"' "$WB_RESULT_FILE"; then
+            echo "need=alert" >> "$GITHUB_OUTPUT"
+          else
+            echo "need=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 查今日是否已提醒（缓存标记，防一天多封）
+        id: sent
+        if: steps.res.outputs.need == 'alert'
+        uses: actions/cache/restore@v4
+        with:
+          path: email-sent-marker
+          key: email-alert-${{ steps.date.outputs.date }}
+
+      - name: 发送 token 失效提醒邮件
+        id: email
+        if: steps.res.outputs.need == 'alert' && steps.sent.outputs.cache-hit != 'true'
+        env:
+          QQ_SMTP_USER: ${{ secrets.QQ_SMTP_USER }}
+          QQ_SMTP_AUTH_CODE: ${{ secrets.QQ_SMTP_AUTH_CODE }}
+          TO_ADDR: 347467854@qq.com
+          FORCE_EMAIL: ${{ github.event.inputs.force_email }}
+        run: |
+          set -euo pipefail
+          if [ -z "$QQ_SMTP_USER" ] || [ -z "$QQ_SMTP_AUTH_CODE" ]; then
+            echo "::warning::缺少 QQ_SMTP_USER / QQ_SMTP_AUTH_CODE Secret，无法发提醒邮件"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, smtplib
+          from email.mime.text import MIMEText
+          from email.header import Header
+          user = os.environ["QQ_SMTP_USER"]
+          code = os.environ["QQ_SMTP_AUTH_CODE"]
+          to = os.environ["TO_ADDR"]
+          body = ("WorkBuddy 签到 token 已失效（HTTP 401），今日签到失败。\n\n"
+                  "请在你的 Mac 终端执行以下命令刷新：\n"
+                  "  source ~/.zshrc\n"
+                  "  cd ~/soft/wb-auto/workbuddy_auto_checkin\n"
+                  "  python refresh_token.py --gh-repo Tliutao/workbuddy_auto_checkin")
+          if os.environ.get("FORCE_EMAIL") == "true":
+              body = "（这是一封链路测试邮件）\n\n" + body
+          msg = MIMEText(body, "plain", "utf-8")
+          msg["Subject"] = Header("⚠️ WorkBuddy 签到 token 失效，请刷新", "utf-8")
+          msg["From"], msg["To"] = user, to
+          with smtplib.SMTP_SSL("smtp.qq.com", 465, timeout=30) as s:
+              s.login(user, code)
+              s.sendmail(user, [to], msg.as_string())
+          print("提醒邮件已发送至", to)
+          PY
+          echo "$(date -u '+%F %T') sent" > email-sent-marker
+
+      - name: 保存今日已提醒标记
+        if: steps.email.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: email-sent-marker
+          key: email-alert-${{ steps.date.outputs.date }}
 
       - name: 汇总
         if: always()
